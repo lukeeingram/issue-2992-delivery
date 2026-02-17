@@ -1,0 +1,32 @@
+--- SkeletonBinary_original.c	2026-02-16 19:55:43.927301012 -0400
++++ SkeletonBinary_onepass.c	2026-02-16 19:55:43.929301051 -0400
+@@ -1027,12 +1027,27 @@
+ 		return *verticesLength;
+ 	}
+ 
+-	float *v = MALLOC(float, (*verticesLength) * 3 * 3);
+-	int *b = MALLOC(int, (*verticesLength) * 3);
++	/* Single pass: read vertex data using dynamically-grown buffers. */
++	int vCapacity = vertexCount * 6; /* initial estimate */
++	int bCapacity = vertexCount * 2; /* initial estimate */
++	float *v = MALLOC(float, vCapacity);
++	int *b = MALLOC(int, bCapacity);
+ 	int boneIdx = 0;
+ 	int vertexIdx = 0;
+ 	for (int i = 0; i < vertexCount; ++i) {
+ 		int boneCount = readVarint(input, 1);
++		int bNeeded = 1 + boneCount;
++		int vNeeded = boneCount * 3;
++		/* Grow bone array if needed */
++		if (boneIdx + bNeeded > bCapacity) {
++			while (boneIdx + bNeeded > bCapacity) bCapacity *= 2;
++			b = REALLOC(b, int, bCapacity);
++		}
++		/* Grow vertex array if needed */
++		if (vertexIdx + vNeeded > vCapacity) {
++			while (vertexIdx + vNeeded > vCapacity) vCapacity *= 2;
++			v = REALLOC(v, float, vCapacity);
++		}
+ 		b[boneIdx++] = boneCount;
+ 		for (int ii = 0; ii < boneCount; ++ii) {
+ 			b[boneIdx++] = readVarint(input, 1);

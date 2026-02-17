@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Issue #2992 — spine-c heap-buffer-overflow in _readVertices</title>
+<style>
+  :root { --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --border: #30363d; --green: #3fb950; --red: #f85149; --blue: #58a6ff; --card: #161b22; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; background: var(--bg); color: var(--fg); line-height: 1.6; padding: 2rem; max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 1.8rem; margin-bottom: 0.5rem; }
+  h2 { font-size: 1.3rem; margin-top: 2rem; margin-bottom: 0.75rem; color: var(--blue); border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+  h3 { font-size: 1.1rem; margin-top: 1.2rem; margin-bottom: 0.5rem; }
+  p, li { margin-bottom: 0.5rem; }
+  ul { padding-left: 1.5rem; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { background: var(--card); padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.9em; }
+  pre { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; overflow-x: auto; font-size: 0.85em; line-height: 1.5; margin: 0.75rem 0; }
+  .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 12px; font-size: 0.8em; font-weight: 600; }
+  .badge-red { background: #f8514922; color: var(--red); border: 1px solid #f8514944; }
+  .badge-green { background: #3fb95022; color: var(--green); border: 1px solid #3fb95044; }
+  table { border-collapse: collapse; width: 100%; margin: 0.75rem 0; }
+  th, td { border: 1px solid var(--border); padding: 0.5rem 0.75rem; text-align: left; }
+  th { background: var(--card); font-weight: 600; }
+  td { font-variant-numeric: tabular-nums; }
+  .highlight-row td { background: #3fb95011; }
+  .file-link { display: inline-block; margin: 0.25rem 0.5rem 0.25rem 0; padding: 0.3rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: 6px; font-size: 0.9em; }
+  .section-files { margin: 1rem 0; }
+  .diff-add { color: var(--green); }
+  .diff-del { color: var(--red); }
+</style>
+</head>
+<body>
+
+<h1>Issue <a href="https://github.com/EsotericSoftware/spine-runtimes/issues/2992">#2992</a> — <code>spine-c</code> heap-buffer-overflow</h1>
+<p style="color:var(--muted)">Analysis &amp; fix prepared for Mario · February 2026</p>
+
+<h2>Problem</h2>
+<p><code>_readVertices()</code> in <code>SkeletonBinary.c</code> allocates buffers for weighted vertex data using hardcoded multipliers:</p>
+<pre><span class="diff-del">float *v = MALLOC(float, (*verticesLength) * 3 * 3);
+int *b = MALLOC(int, (*verticesLength) * 3);</span></pre>
+<p>These assume a maximum of ~3 bones per vertex. The customer's skeleton (<code>TGSoT_Character</code>) has vertices exceeding this limit, causing a <span class="badge badge-red">heap-buffer-overflow</span> that corrupts adjacent heap metadata. The crash manifests on the second load when <code>malloc</code> detects the corrupted metadata.</p>
+
+<h2>Why only spine-c?</h2>
+<p>Every other runtime uses dynamically-growing collections that can't overflow:</p>
+<table>
+  <tr><th>Runtime</th><th>Collection</th><th>Grows?</th><th>Bug?</th></tr>
+  <tr><td><strong>spine-c</strong></td><td>Raw <code>MALLOC</code> with hardcoded size</td><td>❌</td><td>✅ Yes</td></tr>
+  <tr><td>spine-cpp</td><td><code>Vector&lt;T&gt;::add()</code></td><td>✅ auto-realloc at 1.75×</td><td>❌</td></tr>
+  <tr><td>spine-java</td><td><code>FloatArray / IntArray</code></td><td>✅ libGDX dynamic arrays</td><td>❌</td></tr>
+  <tr><td>spine-csharp</td><td><code>ExposedList&lt;T&gt;</code></td><td>✅ <code>Add()</code></td><td>❌</td></tr>
+  <tr><td>spine-ts</td><td><code>Array&lt;number&gt;</code></td><td>✅ native <code>push()</code></td><td>❌</td></tr>
+  <tr><td>spine-haxe</td><td><code>Array&lt;T&gt;</code></td><td>✅ native <code>push()</code></td><td>❌</td></tr>
+</table>
+<p>spine-cpp uses the <em>same</em> <code>verticesLength * 3 * 3</code> estimate as spine-c, but only as an <code>ensureCapacity</code> hint — overflow just triggers a transparent realloc.</p>
+
+<h2>Proposed Fix — Two-Pass Read</h2>
+<p>Save the cursor, scan the binary data to compute exact sizes, rewind, allocate, then read for real.</p>
+<pre><span class="diff-add">/* First pass: scan the binary data to compute exact buffer sizes needed. */
+const unsigned char *savedCursor = input->cursor;
+int totalBoneEntries = 0;
+int totalVertexEntries = 0;
+for (int i = 0; i &lt; vertexCount; ++i) {
+    int boneCount = readVarint(input, 1);
+    totalBoneEntries += 1 + boneCount;
+    totalVertexEntries += boneCount * 3;
+    for (int ii = 0; ii &lt; boneCount; ++ii) {
+        readVarint(input, 1);
+        readFloat(input);
+        readFloat(input);
+        readFloat(input);
+    }
+}
+
+/* Rewind to start of vertex data. */
+input->cursor = savedCursor;
+
+/* Second pass: allocate exact sizes and read. */
+float *v = MALLOC(float, totalVertexEntries);
+int *b = MALLOC(int, totalBoneEntries);</span></pre>
+<p>The rest of the function (the read loop with <code>boneIdx</code>/<code>vertexIdx</code>) is <strong>unchanged</strong>.</p>
+
+<h2>Alternative Considered — One-Pass Realloc</h2>
+<p>Read data in a single loop, growing buffers with <code>REALLOC</code> at 2× when capacity is exceeded (same pattern as spine-cpp's <code>Vector::add</code>). Simpler code but slightly slower and may over-allocate.</p>
+
+<h2>Benchmark Results</h2>
+<p>50,000 iterations of load+dispose of the customer's skeleton (<code>TGSoT_Character.skel.bytes</code>), <code>-O2 -march=native</code>, 5 runs each:</p>
+<table>
+  <tr><th>Approach</th><th>Run 1</th><th>Run 2</th><th>Run 3</th><th>Run 4</th><th>Run 5</th><th>Avg</th></tr>
+  <tr class="highlight-row">
+    <td><strong>Two-pass</strong> (recommended)</td>
+    <td>525.2 µs</td><td>528.7 µs</td><td>528.6 µs</td><td>528.8 µs</td><td>525.5 µs</td>
+    <td><strong>527.4 µs</strong></td>
+  </tr>
+  <tr>
+    <td>One-pass realloc</td>
+    <td>541.0 µs</td><td>539.5 µs</td><td>537.1 µs</td><td>543.0 µs</td><td>547.1 µs</td>
+    <td>541.5 µs</td>
+  </tr>
+</table>
+<p>Two-pass is <strong>~2.7% faster</strong>. The scan pass is nearly free (data is in cache, no stores, no allocator calls), while one-pass pays for multiple <code>realloc</code> calls and capacity-check branches in the hot loop.</p>
+
+<h2>Recommendation</h2>
+<p><span class="badge badge-green">Two-pass</span> — faster, zero memory waste, minimal diff, well-understood binary parsing idiom.</p>
+
+<h2>Files</h2>
+<div class="section-files">
+  <a class="file-link" href="SkeletonBinary_original.c">SkeletonBinary_original.c</a>
+  <a class="file-link" href="SkeletonBinary_twopass.c">SkeletonBinary_twopass.c</a>
+  <a class="file-link" href="SkeletonBinary_onepass.c">SkeletonBinary_onepass.c</a>
+  <a class="file-link" href="fix_twopass.diff">fix_twopass.diff</a>
+  <a class="file-link" href="fix_onepass.diff">fix_onepass.diff</a>
+  <a class="file-link" href="bench.c">bench.c</a>
+  <a class="file-link" href="CMakeLists_benchmark.txt">CMakeLists.txt (benchmark)</a>
+  <a class="file-link" href="session.html">Full pi session log</a>
+</div>
+
+</body>
+</html>

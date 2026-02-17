@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.10)
+project(bench-2992 C)
+
+set(CMAKE_C_STANDARD 99)
+
+set(SPINE_C_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../repos/spine-runtimes/spine-c/spine-c)
+set(SPINE_C_SRC_DIR ${SPINE_C_DIR}/src/spine)
+set(SPINE_C_INC_DIR ${SPINE_C_DIR}/include)
+
+# Collect all spine-c sources EXCEPT SkeletonBinary.c
+file(GLOB SPINE_C_SOURCES "${SPINE_C_SRC_DIR}/*.c")
+list(FILTER SPINE_C_SOURCES EXCLUDE REGEX "SkeletonBinary.*\\.c$")
+
+# -- Variant 1: two-pass fix --
+add_library(spine-c-twopass STATIC ${SPINE_C_SOURCES} ${SPINE_C_SRC_DIR}/SkeletonBinary_1.c)
+target_include_directories(spine-c-twopass PUBLIC ${SPINE_C_INC_DIR})
+
+# -- Variant 2: one-pass realloc fix --
+add_library(spine-c-onepass STATIC ${SPINE_C_SOURCES} ${SPINE_C_SRC_DIR}/SkeletonBinary_2.c)
+target_include_directories(spine-c-onepass PUBLIC ${SPINE_C_INC_DIR})
+
+# -- Benchmark executable for two-pass --
+add_executable(bench-twopass bench.c)
+target_link_libraries(bench-twopass spine-c-twopass m)
+
+# -- Benchmark executable for one-pass --
+add_executable(bench-onepass bench.c)
+target_link_libraries(bench-onepass spine-c-onepass m)
